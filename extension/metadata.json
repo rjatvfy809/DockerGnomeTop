@@ -1,0 +1,8 @@
+{
+  "uuid": "docker-gnome-top@rjatvfy809",
+  "name": "Docker GNOME Top",
+  "description": "Нагрузка Docker-контейнеров в верхней панели: CPU, GPU, NPU, RAM с графиками за 5 минут и списком по контейнерам.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.docker-gnome-top",
+  "url": "https://github.com/rjatvfy809/DockerGnomeTop"
+}

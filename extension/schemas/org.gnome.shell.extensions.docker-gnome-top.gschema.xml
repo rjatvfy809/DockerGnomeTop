@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.docker-gnome-top"
+          path="/org/gnome/shell/extensions/docker-gnome-top/">
+    <key name="refresh-interval" type="i">
+      <range min="1" max="5"/>
+      <default>2</default>
+      <summary>Интервал обновления в секундах</summary>
+    </key>
+    <key name="graph-width" type="i">
+      <range min="24" max="120"/>
+      <default>44</default>
+      <summary>Ширина графика в панели</summary>
+    </key>
+    <key name="panel-box" type="s">
+      <choices>
+        <choice value="left"/>
+        <choice value="center"/>
+        <choice value="right"/>
+      </choices>
+      <default>'right'</default>
+      <summary>Место на верхней панели</summary>
+    </key>
+    <key name="show-cpu" type="b">
+      <default>true</default>
+      <summary>Показывать CPU</summary>
+    </key>
+    <key name="show-gpu" type="b">
+      <default>true</default>
+      <summary>Показывать GPU</summary>
+    </key>
+    <key name="show-npu" type="b">
+      <default>true</default>
+      <summary>Показывать NPU</summary>
+    </key>
+    <key name="show-ram" type="b">
+      <default>true</default>
+      <summary>Показывать RAM</summary>
+    </key>
+  </schema>
+</schemalist>
