@@ -81,6 +81,16 @@ export async function run() {
     await move(400, 700);
     check(!instance._popup.visible, 'список закрывается после ухода указателя');
 
+    // Выключение (в том числе блокировка экрана) при открытом под указателем списке.
+    await move(...center(instance._indicator.items[0].actor));
+    await move(...center(instance._popup));
+    check(instance._popup.visible, 'список открыт перед выключением');
+    Main.extensionManager.disableExtension(UUID);
+    await Scripting.sleep(1000);
+    Main.extensionManager.enableExtension(UUID);
+    await Scripting.sleep(2000);
+    check(extension.state === ENABLED && !extension.error, 'блокировка при открытом списке');
+
     const settings = instance._settings;
     settings.set_int('graph-width', 64);
     settings.set_string('panel-box', 'left');

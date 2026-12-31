@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """Сборщик нагрузки Docker-контейнеров: раз в интервал пишет строку JSON в stdout.
 
-CPU и RAM берутся из cgroup v2, GPU из /proc/<pid>/fdinfo (или через docker exec,
-если процесс чужой), NPU из xrt-smi. Прав root не требуется.
+CPU и RAM берутся из cgroup v2. Источники GPU и NPU выбираются автоматически
+по драйверу (devices.py), доли контейнеров — из /proc/<pid>/fdinfo, nvidia-smi
+или xrt-smi. Прав root не требуется.
 """
 
 from __future__ import annotations
@@ -11,39 +12,28 @@ import argparse
 import json
 import os
 import re
-import struct
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+from devices import AmdNpu, Devices, Nvidia, counts_clients, find_gpus, find_npus
+from util import clamp_percent, parse_number, read_text, run
 
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 PID_CGROUP = re.compile(r"docker[-/]([0-9a-f]{64})")
 CGROUP_PATTERNS = ("system.slice/docker-*.scope", "docker/*")
 METADATA_TTL = 30.0
+INSPECT_RETRY = 5.0
+INSPECT_LIMIT = 64 * 1024**2
 IDLE_EXEC_TTL = 5.0
+EXEC_LIMIT = 1024**2
 MAX_EXEC_USERS = 4
 SIZE_UNITS = {"": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
-
-
-def read_text(path: Path) -> str | None:
-    try:
-        return path.read_text()
-    except OSError:
-        return None
-
-
-def run(command: list[str], timeout: float = 5.0) -> str | None:
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout if result.returncode == 0 else None
-
-
-def clamp_percent(value: float) -> float:
-    return round(min(100.0, max(0.0, value)), 2)
+GPU_MEMORY = re.compile(r"(vram|gtt|local|system|stolen)\d*")
+# Не выводят счётчик, пока клиент ничего не посчитал: его отсутствие значит ноль.
+COUNTING_DRIVERS = {"amdgpu", "i915", "xe", "amdxdna_accel_driver"}
+NPU_DRIVERS = {"amdxdna_accel_driver", "intel_vpu"}
+UNKNOWN = {"gpu_access": False, "npu_access": False, "drm": False, "nvidia": False}
 
 
 # --- cgroup ---------------------------------------------------------------
@@ -87,17 +77,51 @@ def cgroup_pids(cgroup: Path) -> list[int]:
 # --- сведения о контейнерах -----------------------------------------------
 
 
-def device_access(info: dict) -> tuple[bool, bool]:
-    """Может ли контейнер вообще обратиться к GPU и NPU."""
+def device_requests(host: dict) -> set[str]:
+    """Устройства из `--gpus` и CDI (`--device nvidia.com/gpu=all`)."""
+    found = set()
+    for request in host.get("DeviceRequests") or []:
+        names = [request.get("Driver") or "", *(request.get("DeviceIDs") or [])]
+        text = " ".join(names).lower()
+        capabilities = {c for group in request.get("Capabilities") or [] for c in group}
+        if "/npu" in text:
+            found.add("npu")
+        elif "amd" in text or "intel" in text:
+            found.add("drm")
+        elif "nvidia" in text or "gpu" in capabilities:
+            found.add("nvidia")
+    return found
+
+
+def runtime_devices(info: dict, host: dict) -> set[str]:
+    """Устройства от среды запуска производителя (`--runtime nvidia` или amd)."""
+    runtime = host.get("Runtime") or ""
+    kind = {"nvidia": "nvidia", "amd": "drm"}.get(runtime)
+    if kind is None:
+        return set()
+    prefix = f"{runtime.upper()}_VISIBLE_DEVICES="
+    for item in (info.get("Config") or {}).get("Env") or []:
+        if item.startswith(prefix):
+            return set() if item.removeprefix(prefix) in ("", "void", "none") else {kind}
+    return set()
+
+
+def device_access(info: dict) -> set[str]:
+    """Что доступно контейнеру: "drm" (/dev/dri), "nvidia", "npu"."""
     host = info.get("HostConfig") or {}
-    if host.get("Privileged"):
-        return True, True
-    sources = [item.get("PathOnHost", "") for item in host.get("Devices") or []]
-    sources += [item.get("Source", "") for item in info.get("Mounts") or []]
-    whole_dev = "/dev" in sources
-    gpu = whole_dev or any(s.startswith(("/dev/dri", "/dev/kfd")) for s in sources)
-    npu = whole_dev or any(s.startswith("/dev/accel") for s in sources)
-    return gpu, npu
+    sources = [item.get("PathOnHost") or "" for item in host.get("Devices") or []]
+    sources += [item.get("Source") or "" for item in info.get("Mounts") or []]
+    if host.get("Privileged") or "/dev" in sources:
+        return {"drm", "nvidia", "npu"}
+    found = device_requests(host) | runtime_devices(info, host)
+    for kind, prefixes in (
+        ("drm", ("/dev/dri", "/dev/kfd")),
+        ("nvidia", ("/dev/nvidia",)),
+        ("npu", ("/dev/accel",)),
+    ):
+        if any(source.startswith(prefixes) for source in sources):
+            found.add(kind)
+    return found
 
 
 class Containers:
@@ -105,78 +129,100 @@ class Containers:
 
     def __init__(self) -> None:
         self.known: dict[str, dict] = {}
-        self.refreshed = 0.0
+        self.refreshed = float("-inf")
+        self.retry_at = float("-inf")
 
     def update(self, ids: list[str], now: float) -> None:
         stale = now - self.refreshed > METADATA_TTL
         wanted = ids if stale else [i for i in ids if i not in self.known]
-        if wanted:
-            self._inspect(wanted)
-        if stale:
-            self.refreshed = now
+        # Недоступный docker не опрашивается каждый раз: ответа можно ждать секундами.
+        if wanted and now >= self.retry_at:
+            if self._inspect(wanted):
+                self.refreshed = now if stale else self.refreshed
+            else:
+                self.retry_at = now + INSPECT_RETRY
         self.known = {i: self.known[i] for i in ids if i in self.known}
 
-    def _inspect(self, ids: list[str]) -> None:
+    def _inspect(self, ids: list[str]) -> bool:
         # Если контейнер уже исчез, docker вернёт код 1, но остальные выведет.
+        command = ["docker", "inspect", "--type", "container", *ids]
         try:
-            output = subprocess.run(
-                ["docker", "inspect", "--type", "container", *ids],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            ).stdout
-            items = json.loads(output or "[]")
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            return
+            items = json.loads(run(command, limit=INSPECT_LIMIT, any_code=True) or "[]")
+        except ValueError:
+            return False
         for item in items:
-            gpu, npu = device_access(item)
+            access = device_access(item)
             self.known[item["Id"]] = {
                 "name": item["Name"].lstrip("/"),
-                "gpu_access": gpu,
-                "npu_access": npu,
+                "gpu_access": bool(access & {"drm", "nvidia"}),
+                "npu_access": "npu" in access,
+                "drm": "drm" in access,
+                "nvidia": "nvidia" in access,
             }
+        return bool(items)
 
     def get(self, cid: str) -> dict:
-        return self.known.get(cid) or {
-            "name": cid[:12],
-            "gpu_access": False,
-            "npu_access": False,
-        }
+        return self.known.get(cid) or {"name": cid[:12], **UNKNOWN}
 
 
-# --- GPU ------------------------------------------------------------------
+# --- fdinfo ---------------------------------------------------------------
 
 
-def parse_size(value: str) -> int:
-    number, _, unit = value.partition(" ")
-    return int(number) * SIZE_UNITS.get(unit, 1)
+def parse_fdinfo(text: str) -> dict | None:
+    """Счётчики одного клиента DRM (GPU или NPU) из одного файла fdinfo.
 
-
-def parse_fdinfo(text: str) -> tuple[tuple[str, str], dict[str, int], int] | None:
-    """(клиент DRM, наносекунды по движкам, байты памяти) из одного fdinfo."""
+    engines: {движок: (занято, всего или None, число движков)}. Драйверы сообщают либо
+    наносекунды (amdgpu, i915), либо такты вместе с их общим числом (xe).
+    """
     fields = {}
     for line in text.splitlines():
         key, separator, value = line.partition(":")
         if separator and key.startswith("drm-"):
-            fields[key] = value.strip()
+            fields[key.strip()] = value.strip()
     client = fields.get("drm-client-id")
     if client is None:
         return None
-    engines = {
-        key.removeprefix("drm-engine-"): int(value.split()[0])
-        for key, value in fields.items()
-        if key.startswith("drm-engine-") and value.endswith(" ns")
+    numbers = {key: parse_number(value) for key, value in fields.items()}
+
+    def number(key: str) -> int | None:
+        return numbers[key][0] if numbers.get(key) else None
+
+    engines = {}
+    for key, value in numbers.items():
+        if value is None:
+            continue
+        if key.startswith("drm-engine-") and value[1] == "ns":
+            name, whole = key.removeprefix("drm-engine-"), None
+        elif key.startswith("drm-cycles-"):
+            name = key.removeprefix("drm-cycles-")
+            whole = number(f"drm-total-cycles-{name}")
+            if whole is None:
+                continue
+        else:
+            continue
+        engines[name] = (value[0], whole, number(f"drm-engine-capacity-{name}") or 1)
+    return {
+        "key": (fields.get("drm-pdev", ""), client),
+        "npu": fields.get("drm-driver") in NPU_DRIVERS,
+        "counts": bool(engines) or fields.get("drm-driver") in COUNTING_DRIVERS,
+        "engines": engines,
+        "memory": resident_memory(numbers),
     }
-    memory = 0
-    for region in ("vram", "gtt"):
-        value = fields.get(f"drm-resident-{region}") or fields.get(f"drm-memory-{region}")
-        memory += parse_size(value) if value else 0
-    return (fields.get("drm-pdev", ""), client), engines, memory
+
+
+def resident_memory(numbers: dict[str, tuple[int, str] | None]) -> int:
+    """Память устройства; старые ядра называют её drm-memory-*, новые drm-resident-*."""
+    regions: dict[str, int] = {}
+    for prefix in ("drm-memory-", "drm-resident-"):
+        for key, value in numbers.items():
+            region = key.removeprefix(prefix)
+            if value and key.startswith(prefix) and GPU_MEMORY.fullmatch(region):
+                regions[region] = value[0] * SIZE_UNITS.get(value[1], 1)
+    return sum(regions.values())
 
 
 def read_fdinfo(pid: int, proc: Path) -> list[str] | None:
-    """fdinfo DRM-дескрипторов процесса; None, если нет прав на чтение."""
+    """fdinfo дескрипторов GPU и NPU процесса; None, если нет прав на чтение."""
     directory = proc / str(pid) / "fd"
     try:
         descriptors = os.listdir(directory)
@@ -187,9 +233,9 @@ def read_fdinfo(pid: int, proc: Path) -> list[str] | None:
     texts = []
     for fd in descriptors:
         try:
-            if not os.readlink(directory / fd).startswith("/dev/dri/"):
+            if not os.readlink(directory / fd).startswith(("/dev/dri/", "/dev/accel/")):
                 continue
-            texts.append((proc / str(pid) / "fdinfo" / fd).read_text())
+            texts.append((proc / str(pid) / "fdinfo" / fd).read_text(errors="replace"))
         except PermissionError:
             return None
         except OSError:
@@ -217,19 +263,23 @@ def split_grep(output: str) -> list[str]:
 def exec_fdinfo(cid: str, user: str) -> list[str] | None:
     """Прочитать fdinfo изнутри контейнера от имени владельца процессов."""
     script = 'grep -sH "^drm-" /proc/[0-9]*/fdinfo/*; true'
-    output = run(["docker", "exec", "-u", user, cid, "sh", "-c", script], timeout=3.0)
+    output = run(["docker", "exec", "-u", user, cid, "sh", "-c", script], timeout=3.0, limit=EXEC_LIMIT)
     return None if output is None else split_grep(output)
 
 
-class GpuSampler:
+class FdinfoSampler:
+    """Загрузка GPU и NPU контейнером по счётчикам его клиентов DRM."""
+
     def __init__(self, proc: Path) -> None:
         self.proc = proc
         self.previous: dict[str, tuple[float, dict]] = {}
         self.idle_until: dict[str, float] = {}
+        self.failed_until: dict[str, float] = {}
 
     def forget_missing(self, present: dict) -> None:
         self.previous = {c: v for c, v in self.previous.items() if c in present}
         self.idle_until = {c: v for c, v in self.idle_until.items() if c in present}
+        self.failed_until = {c: v for c, v in self.failed_until.items() if c in present}
 
     def _collect(self, cid: str, cgroup: Path, now: float) -> list[str] | None:
         texts: list[str] = []
@@ -244,44 +294,75 @@ class GpuSampler:
                 texts.extend(found)
         if not foreign or now < self.idle_until.get(cid, 0.0):
             return texts
+        # Зависший или неподходящий контейнер не должен тормозить каждый замер.
+        if now < self.failed_until.get(cid, 0.0):
+            return None
         inside = []
         for user in sorted(foreign)[:MAX_EXEC_USERS]:
             found = exec_fdinfo(cid, user)
             if found is None:
+                self.failed_until[cid] = now + IDLE_EXEC_TTL
                 return None
             inside.extend(found)
         if not inside:
             self.idle_until[cid] = now + IDLE_EXEC_TTL
         return texts + inside
 
-    def sample(self, cid: str, cgroup: Path, now: float) -> tuple[float | None, int | None]:
-        """Загрузка самого занятого движка в процентах и память GPU."""
+    def sample(self, cid: str, cgroup: Path, now: float) -> dict | None:
+        """{"gpu": %, "npu": %, "memory": байты}; None, если fdinfo не прочитать."""
         texts = self._collect(cid, cgroup, now)
         if texts is None:
             self.previous.pop(cid, None)
-            return None, None
-        clients = {}
-        for parsed in filter(None, map(parse_fdinfo, texts)):
-            clients[parsed[0]] = parsed[1:]
-        memory = sum(item[1] for item in clients.values())
+            return None
+        # Один клиент виден через несколько дескрипторов — ключ убирает повторы.
+        clients = {c["key"]: c for c in map(parse_fdinfo, texts) if c}
         previous = self.previous.get(cid)
         self.previous[cid] = (now, clients)
-        if previous is None:
-            return None, memory
-        return engine_load(previous[1], clients, now - previous[0]), memory
+        result = {"memory": sum(c["memory"] for c in clients.values() if not c["npu"])}
+        for kind, npu in (("gpu", False), ("npu", True)):
+            after = {key: c for key, c in clients.items() if c["npu"] == npu}
+            result[kind] = None
+            if previous is not None:
+                result[kind] = engine_load(previous[1], after, now - previous[0])
+        return result
 
 
-def engine_load(before: dict, after: dict, elapsed: float) -> float:
-    busy: dict[str, int] = {}
-    for client, (engines, _) in after.items():
-        old = before.get(client)
+def engine_load(before: dict, after: dict, elapsed: float) -> float | None:
+    """Загрузка самого занятого движка; None, если драйвер не ведёт счётчиков."""
+    if elapsed <= 0 or (after and not any(c["counts"] for c in after.values())):
+        return None
+    busy: dict[tuple[str, str], float] = {}
+    for key, client in after.items():
+        old = before.get(key)
         if old is None:
             continue
-        for name, value in engines.items():
-            busy[name] = busy.get(name, 0) + max(0, value - old[0].get(name, value))
-    if not busy or elapsed <= 0:
-        return 0.0
-    return clamp_percent(max(busy.values()) / (elapsed * 1e9) * 100)
+        for name, (used, whole, capacity) in client["engines"].items():
+            used_before, whole_before, _ = old["engines"].get(name, (used, whole, capacity))
+            period = elapsed * 1e9 if whole is None else whole - (whole_before or 0)
+            if period > 0:
+                # Одноимённые движки разных видеокарт складывать нельзя.
+                engine = (key[0], name)
+                share = max(0, used - used_before) / (period * capacity)
+                busy[engine] = busy.get(engine, 0.0) + share
+    return clamp_percent(max(busy.values(), default=0.0) * 100)
+
+
+# --- NVIDIA ---------------------------------------------------------------
+
+
+def nvidia_usage(processes: list | None, proc: Path) -> dict[str, tuple[float, int]] | None:
+    """{контейнер: (загрузка самой занятой видеокарты, память)} по процессам."""
+    if processes is None:
+        return None
+    loads: dict[str, dict[str, int]] = {}
+    memory: dict[str, int] = {}
+    for gpu, pid, load, used in processes:
+        cid = pid_container(pid, proc)
+        if cid:
+            cards = loads.setdefault(cid, {})
+            cards[gpu] = cards.get(gpu, 0) + load
+            memory[cid] = memory.get(cid, 0) + used
+    return {c: (clamp_percent(max(cards.values())), memory[c]) for c, cards in loads.items()}
 
 
 # --- NPU ------------------------------------------------------------------
@@ -297,19 +378,24 @@ def parse_xrt(document: dict) -> dict[tuple[int, str], int]:
                 try:
                     key = (int(context["pid"]), str(context["context_id"]))
                     contexts[key] = int(context["command_completions"])
-                except (KeyError, ValueError):
+                except (KeyError, TypeError, ValueError):
                     continue
     return contexts
 
 
-def read_xrt(report: Path) -> dict | None:
-    command = ["xrt-smi", "examine", "-r", "aie-partitions", "-f", "JSON"]
-    if run([*command, "-o", str(report), "--force"]) is None:
-        return None
+def read_xrt() -> dict | None:
+    """Отчёт xrt-smi. Он умеет писать только в файл, поэтому файл создаётся в памяти."""
+    descriptor = os.memfd_create("docker-gnome-top-npu")
     try:
-        return json.loads(report.read_text())
+        command = ["xrt-smi", "examine", "-r", "aie-partitions", "-f", "JSON"]
+        output = ["-o", f"/proc/self/fd/{descriptor}", "--force"]
+        if run([*command, *output], pass_fds=(descriptor,)) is None:
+            return None
+        return json.loads(os.pread(descriptor, os.fstat(descriptor).st_size, 0))
     except (OSError, ValueError):
         return None
+    finally:
+        os.close(descriptor)
 
 
 def pid_container(pid: int, proc: Path) -> str | None:
@@ -320,13 +406,12 @@ def pid_container(pid: int, proc: Path) -> str | None:
 class NpuSampler:
     """Делит общую загрузку NPU по доле завершённых заданий контейнера."""
 
-    def __init__(self, proc: Path, report: Path) -> None:
+    def __init__(self, proc: Path) -> None:
         self.proc = proc
-        self.report = report
         self.previous: dict[tuple[int, str], int] | None = None
 
     def shares(self) -> dict[str, float] | None:
-        document = read_xrt(self.report)
+        document = read_xrt()
         if document is None:
             self.previous = None
             return None
@@ -347,20 +432,9 @@ class NpuSampler:
 # --- весь компьютер -------------------------------------------------------
 
 
-def parse_npu_metrics(data: bytes) -> float | None:
-    """Средняя загрузка колонок NPU из gpu_metrics v3.0 драйвера amdgpu."""
-    if len(data) < 62 or data[2:4] != b"\x03\x00":
-        return None
-    columns = [v for v in struct.unpack_from("<8H", data, 46) if v <= 100]
-    return round(sum(columns) / len(columns), 2) if columns else None
-
-
 class Host:
-    def __init__(self, sys_root: Path, proc: Path) -> None:
+    def __init__(self, proc: Path) -> None:
         self.proc = proc
-        self.gpu_files = list(sys_root.glob("class/drm/card*/device/gpu_busy_percent"))
-        self.metrics_files = list(sys_root.glob("class/drm/card*/device/gpu_metrics"))
-        self.has_npu = any(sys_root.glob("class/accel/accel*"))
         self.previous_cpu: tuple[int, int] | None = None
 
     def cpu(self) -> float | None:
@@ -378,33 +452,21 @@ class Host:
         total = int(values["MemTotal"]) * 1024
         return total - int(values["MemAvailable"]) * 1024, total
 
-    def gpu(self) -> float | None:
-        values = [int(t) for t in map(read_text, self.gpu_files) if t]
-        return float(max(values)) if values else None
-
-    def npu(self) -> float | None:
-        if not self.has_npu:
-            return None
-        for path in self.metrics_files:
-            try:
-                value = parse_npu_metrics(path.read_bytes())
-            except OSError:
-                continue
-            if value is not None:
-                return value
-        return None
-
 
 # --- цикл -----------------------------------------------------------------
 
 
 class Collector:
-    def __init__(self, sys_root: Path, proc: Path, report: Path) -> None:
+    def __init__(self, sys_root: Path, proc: Path) -> None:
         self.cgroup_root = sys_root / "fs/cgroup"
         self.containers = Containers()
-        self.host = Host(sys_root, proc)
-        self.gpu = GpuSampler(proc)
-        self.npu = NpuSampler(proc, report)
+        self.host = Host(proc)
+        self.proc = proc
+        self.gpus = Devices(sys_root, find_gpus)
+        self.npus = Devices(sys_root, find_npus)
+        self.fdinfo = FdinfoSampler(proc)
+        self.npu = NpuSampler(proc)
+        self.npu_counts_clients: bool | None = None
         self.cpus = os.cpu_count() or 1
         self.cpu_previous: dict[str, tuple[float, int]] = {}
 
@@ -419,41 +481,90 @@ class Collector:
         elapsed_usec = (now - previous[0]) * 1e6 * self.cpus
         return clamp_percent((usage - previous[1]) / elapsed_usec * 100)
 
-    def _container(self, cid: str, cgroup: Path, host: dict, shares: dict | None) -> dict:
+    def _shared_usage(self, metas: list[dict]) -> tuple[dict | None, dict | None]:
+        """Запросы, общие для всех контейнеров: nvidia-smi и xrt-smi.
+
+        Выполняются, только если есть контейнер, которому они нужны.
+        """
+        nvidia = shares = None
+        card = self.gpus.named("nvidia")
+        if isinstance(card, Nvidia) and any(m["nvidia"] for m in metas):
+            nvidia = nvidia_usage(card.processes(), self.proc)
+        npu = next((s for s in self.npus.sources if isinstance(s, AmdNpu)), None)
+        if npu and any(m["npu_access"] for m in metas):
+            if self.npu_counts_clients is None:
+                self.npu_counts_clients = any(map(counts_clients, Path("/dev/accel").glob("accel*")))
+            if not self.npu_counts_clients:
+                shares = self.npu.shares()
+        else:
+            self.npu.previous = None
+        return nvidia, shares
+
+    def _device_usage(
+        self, cid: str, cgroup: Path, now: float, nvidia: dict | None, shares: dict | None, npu: float | None
+    ) -> dict:
+        """Загрузка GPU и NPU контейнером: None — нет данных, 0 — не используется."""
         meta = self.containers.get(cid)
-        now = time.monotonic()
-        item = {
-            "id": cid[:12],
-            "cpu": self._cpu(cid, cgroup, now),
-            "ram": read_ram(cgroup),
-            "gpu": None if host["gpu"] is None else 0.0,
-            "gpu_mem": 0,
-            "npu": None if host["npu"] is None else 0.0,
-            **meta,
-        }
-        if meta["gpu_access"] and host["gpu"] is not None:
-            item["gpu"], item["gpu_mem"] = self.gpu.sample(cid, cgroup, now)
-        if meta["npu_access"] and host["npu"] is not None:
-            item["npu"] = None if shares is None else clamp_percent(host["npu"] * shares.get(cid, 0.0))
-        return item
+        drm = any(not isinstance(s, Nvidia) for s in self.gpus.sources) and meta["drm"]
+        own_npu = meta["npu_access"] and self.npus.sources
+        usage = {"gpu": 0.0, "gpu_mem": 0, "npu": 0.0}
+        found = None
+        if drm or (own_npu and self.npu_counts_clients):
+            found = self.fdinfo.sample(cid, cgroup, now)
+        loads = []
+        if drm:
+            loads.append(found and found["gpu"])
+            usage["gpu_mem"] += found["memory"] if found else 0
+        if meta["nvidia"] and self.gpus.named("nvidia"):
+            load, memory = (None, 0) if nvidia is None else nvidia.get(cid, (0.0, 0))
+            loads.append(load)
+            usage["gpu_mem"] += memory
+        if loads:
+            usage["gpu"] = max((v for v in loads if v is not None), default=None)
+        if own_npu:
+            if self.npu_counts_clients:
+                usage["npu"] = found and found["npu"]
+            elif shares is None or npu is None:
+                usage["npu"] = None
+            else:
+                usage["npu"] = clamp_percent(npu * shares.get(cid, 0.0))
+        return usage
 
     def sample(self) -> dict:
         cgroups = find_cgroups(self.cgroup_root)
-        self.containers.update(list(cgroups), time.monotonic())
+        now = time.monotonic()
+        self.containers.update(list(cgroups), now)
+        self.gpus.update(now)
+        self.npus.update(now)
+        gpu, npu = self.gpus.sample(now), self.npus.sample(now)
         used, total = self.host.ram()
         host = {
             "cpu": self.host.cpu(),
-            "gpu": self.host.gpu(),
-            "npu": self.host.npu(),
+            "gpu": gpu["load"],
+            "npu": npu["load"],
             "ram": used,
             "ram_total": total,
             "cpus": self.cpus,
+            "gpu_source": gpu["source"],
+            "npu_source": npu["source"],
+            "gpu_problem": gpu["problem"],
+            "npu_problem": npu["problem"],
+            "docker_ok": not cgroups or bool(self.containers.known),
         }
-        wants_npu = any(self.containers.get(cid)["npu_access"] for cid in cgroups)
-        shares = self.npu.shares() if wants_npu and host["npu"] is not None else None
-        items = [self._container(cid, path, host, shares) for cid, path in cgroups.items()]
+        metas = {cid: self.containers.get(cid) for cid in cgroups}
+        nvidia, shares = self._shared_usage(list(metas.values()))
+        items = []
+        for cid, cgroup in cgroups.items():
+            now = time.monotonic()
+            items.append({
+                "id": cid[:12],
+                "cpu": self._cpu(cid, cgroup, now),
+                "ram": read_ram(cgroup),
+                **self._device_usage(cid, cgroup, now, nvidia, shares, npu["load"]),
+                **{key: metas[cid][key] for key in ("name", "gpu_access", "npu_access")},
+            })
         self.cpu_previous = {c: v for c, v in self.cpu_previous.items() if c in cgroups}
-        self.gpu.forget_missing(cgroups)
+        self.fdinfo.forget_missing(cgroups)
         return {"time": time.time(), "host": host, "containers": items}
 
 
@@ -464,10 +575,7 @@ def main() -> int:
     args = parser.parse_args()
     interval = min(5.0, max(1.0, args.interval))
 
-    # Постоянное имя в каталоге сеанса: расширение завершает сборщик через SIGKILL,
-    # временные каталоги после этого накапливались бы.
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    collector = Collector(Path("/sys"), Path("/proc"), runtime / "docker-gnome-top-npu.json")
+    collector = Collector(Path("/sys"), Path("/proc"))
     collector.sample()
     sent = 0
     deadline = time.monotonic() + 1.0

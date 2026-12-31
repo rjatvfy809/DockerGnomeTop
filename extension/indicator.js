@@ -35,7 +35,7 @@ function createItem(metric, graphWidth) {
     graph.style = `width: ${graphWidth}px;`;
     actor.add_child(text);
     actor.add_child(graph);
-    return {metric, actor, value, graph};
+    return {metric, actor, name, value, graph};
 }
 
 export const Indicator = GObject.registerClass(
@@ -57,11 +57,12 @@ class DockerTopIndicator extends PanelMenu.Button {
 
     update(history, maxGap) {
         const {time, host} = history.latest;
-        for (const {metric, actor, value, graph} of this.items) {
-            const series = history.total[metric.key];
+        for (const {metric, actor, name, value, graph} of this.items) {
+            const {series, whole} = history.summary(metric.key);
             // Метрика без устройства на этом компьютере не показывается.
             actor.visible = metric.key === 'ram' || metric.key === 'cpu' ||
-                host[metric.key] !== null;
+                Boolean(host[`${metric.key}_source`]);
+            name.text = whole ? `${metric.label} ПК` : metric.label;
             value.text = formatValue(metric.key, series.points.at(-1)[1]);
             graph.setData({
                 series,

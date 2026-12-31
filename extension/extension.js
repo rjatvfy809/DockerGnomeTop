@@ -36,6 +36,7 @@ export default class DockerGnomeTopExtension extends Extension {
     disable() {
         this._settings.disconnectObject(this);
         Main.overview.disconnectObject(this);
+        this._popup.disconnectObject(this);
         this._client.stop();
         this._destroyIndicator();
         this._popup.destroy();
@@ -59,9 +60,11 @@ export default class DockerGnomeTopExtension extends Extension {
     }
 
     _destroyIndicator() {
-        this._closePopup();
-        this._indicator.destroy();
+        // Уничтожение под указателем вызывает _onHover: индикатора там уже быть не должно.
+        const indicator = this._indicator;
         this._indicator = null;
+        indicator.destroy();
+        this._closePopup();
     }
 
     _onSettingChanged(key) {
@@ -87,12 +90,16 @@ export default class DockerGnomeTopExtension extends Extension {
         if (!this._history.latest)
             return;
         this._indicator.update(this._history, this._maxGap);
+        if (this._opened && !this._opened.actor.visible)
+            this._closePopup();
         if (this._opened)
             this._popup.update(this._history, this._opened.metric, this._maxGap);
     }
 
     _onHover() {
         this._cancelHover();
+        if (!this._indicator)
+            return;
         const item = this._indicator.items.find(i => i.actor.hover);
         if (item) {
             if (this._opened)
@@ -141,8 +148,9 @@ export default class DockerGnomeTopExtension extends Extension {
     }
 
     _closePopup() {
-        this._cancelHover();
         this._opened = null;
+        // Скрытие под указателем само вызывает _onHover, поэтому таймер снимается после.
         this._popup.hide();
+        this._cancelHover();
     }
 }

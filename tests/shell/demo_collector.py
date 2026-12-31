@@ -36,7 +36,8 @@ def sample(step, when):
             "gpu_access": gpu is not None, "npu_access": npu is not None,
         })
     host = {"cpu": 31.0, "gpu": 64.0, "npu": 24.0, "ram": 17 * GIB,
-            "ram_total": 30 * GIB, "cpus": 12}
+            "ram_total": 30 * GIB, "cpus": 12, "docker_ok": True,
+            "gpu_source": "amdgpu", "npu_source": "amdxdna", "gpu_problem": None, "npu_problem": None}
     return {"time": when, "host": host, "containers": containers}
 
 

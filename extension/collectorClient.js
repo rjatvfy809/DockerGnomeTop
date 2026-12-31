@@ -20,7 +20,8 @@ export class CollectorClient {
         this._cancellable = new Gio.Cancellable();
         try {
             this._process = Gio.Subprocess.new(
-                ['/usr/bin/python3', '-B', this._script, '--interval', String(interval)],
+                // -E и -s: модули берутся только из системы и каталога расширения.
+                ['/usr/bin/python3', '-B', '-E', '-s', this._script, '--interval', String(interval)],
                 Gio.SubprocessFlags.STDOUT_PIPE);
         } catch (error) {
             console.error(`Docker GNOME Top: сборщик не запустился: ${error.message}`);

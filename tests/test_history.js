@@ -29,6 +29,18 @@ equal(history.rows('cpu').map(r => r.container.id), ['b', 'a'], 'sorted by load'
 history.add(sample(2, [container('a', 1)]));
 equal([...history.containers.keys()], ['a'], 'stopped container is forgotten');
 
+const withAccess = (gpu, gpu_access) => ({...container('a', 1), gpu, gpu_access});
+equal(total([withAccess(null, true), withAccess(0, false)], 'gpu'), null,
+    'containers without the device do not hide missing data');
+const device = new History();
+device.add({time: 1, host: {gpu: 40, gpu_source: 'amdgpu'}, containers: [withAccess(0, false)]});
+equal(device.summary('gpu').series.points, [[1, 40]], 'whole computer when no container has GPU');
+equal(device.summary('cpu').whole, false, 'cpu is always about containers');
+device.add({time: 2, host: {gpu: 50, gpu_source: 'amdgpu'}, containers: [withAccess(7, true)]});
+equal(device.summary('gpu').series.points.at(-1), [2, 7], 'containers when one has GPU');
+device.add({time: 0.5, host: {}, containers: []});
+equal(device.total.cpu.points.length, 1, 'clock moved back clears history');
+
 equal(formatPercent(3.44), '3,4%', 'small percent');
 equal(formatPercent(null), '—', 'missing percent');
 equal(formatBytes(3 * 1024 ** 3), '3,00 ГиБ', 'gibibytes');

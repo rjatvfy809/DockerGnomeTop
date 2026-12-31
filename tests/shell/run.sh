@@ -11,7 +11,8 @@ if [[ ${1:-} == --demo ]]; then
     shift
 fi
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# gvfs может ещё закрываться и держать свой каталог: на результат это не влияет.
+trap 'rm -rf "$work" 2>/dev/null || true' EXIT
 export DGT_SHOTS=${1:-$work/shots}
 mkdir -p "$DGT_SHOTS" "$work/data/gnome-shell/extensions" "$work/config" "$work/cache"
 mkdir -m 700 "$work/runtime"
