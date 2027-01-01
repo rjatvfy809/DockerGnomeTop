@@ -162,11 +162,54 @@ class FdinfoTest(unittest.TestCase):
         sampler = collector.FdinfoSampler(Path("/nonexistent"))
         with (mock.patch.object(collector, "cgroup_pids", return_value=[1]),
               mock.patch.object(collector, "read_fdinfo", return_value=None),
-              mock.patch.object(collector, "process_owner", return_value="0:0"),
+              mock.patch.object(collector, "inner_pids", return_value={"0:0": [1]}),
               mock.patch.object(collector, "exec_fdinfo", return_value=None) as execute):
             for now in (10.0, 11.0, 12.0, 16.0):
                 self.assertIsNone(sampler.sample(CID, Path("/nonexistent"), now))
         self.assertEqual(execute.call_count, 2)
+
+    @staticmethod
+    def fake_proc(folder, processes):
+        """processes: {pid: (uid, NSpid, время запуска)}."""
+        for pid, (uid, numbers, started) in processes.items():
+            process = Path(folder) / str(pid)
+            process.mkdir()
+            ids = "\t".join([str(uid)] * 4)
+            process.joinpath("status").write_text(
+                f"Name:\tx\nUid:\t{ids}\nGid:\t{ids}\nNSpid:\t{numbers}\n")
+            process.joinpath("stat").write_text(f"{pid} (a) b) S {'0 ' * 18}{started} 0\n")
+        return Path(folder)
+
+    def asked(self, processes, own):
+        """Команды docker exec для контейнера с процессами own."""
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(collector, "cgroup_pids", return_value=own),
+              mock.patch.object(collector, "read_fdinfo", return_value=None),
+              mock.patch.object(collector, "run", return_value="") as run):
+            sampler = collector.FdinfoSampler(self.fake_proc(folder, processes))
+            sampler.sample(CID, Path("/nonexistent"), 10.0)
+        return [(call.args[0][3], call.args[0][-1]) for call in run.call_args_list]
+
+    def test_only_own_processes_are_read_inside_container(self):
+        script = 'grep -sH "^drm-" {}; true'.format
+        # Обычный контейнер: номера переводятся в нумерацию контейнера.
+        processes = {500: (0, "500\t1", 10), 501: (0, "501\t7", 20), 502: (70, "502\t8", 20)}
+        self.assertEqual(self.asked(processes, [500, 501, 502]), [
+            ("0:0", script("/proc/1/fdinfo/* /proc/7/fdinfo/*")),
+            ("70:70", script("/proc/8/fdinfo/*")),
+        ])
+        # --pid host: процесс 400 контейнеру виден, но ему не принадлежит.
+        processes = {400: (0, "400", 1), 600: (0, "600", 30)}
+        self.assertEqual(self.asked(processes, [600]), [("0:0", script("/proc/600/fdinfo/*"))])
+
+    def test_nested_and_entering_processes(self):
+        # 701 — Docker в Docker, 650 ещё не вошёл в пространство pid контейнера.
+        processes = {700: (0, "700\t1", 10), 701: (0, "701\t9\t1", 20), 650: (0, "650", 30)}
+        self.assertEqual(self.asked(processes, [650, 700, 701]),
+                         [("0:0", 'grep -sH "^drm-" /proc/1/fdinfo/* /proc/9/fdinfo/*; true')])
+
+    def test_finished_processes_are_not_asked(self):
+        self.assertEqual(self.asked({}, [800]), [])
 
     def test_garbage_from_container_is_ignored(self):
         self.assertIsNone(collector.parse_fdinfo("pos:\t0\n"))

@@ -243,11 +243,40 @@ def read_fdinfo(pid: int, proc: Path) -> list[str] | None:
     return texts
 
 
-def process_owner(pid: int, proc: Path) -> str | None:
+def process_identity(pid: int, proc: Path) -> tuple[str, list[int]] | None:
+    """("uid:gid", номера процесса во вложенных пространствах pid от хоста вглубь)."""
     status = read_text(proc / str(pid) / "status") or ""
     uid = re.search(r"^Uid:\s+(\d+)", status, re.MULTILINE)
     gid = re.search(r"^Gid:\s+(\d+)", status, re.MULTILINE)
-    return f"{uid.group(1)}:{gid.group(1)}" if uid and gid else None
+    numbers = re.search(r"^NSpid:((?:\s+\d+)+)$", status, re.MULTILINE)
+    if not (uid and gid and numbers):
+        return None
+    return f"{uid.group(1)}:{gid.group(1)}", [int(n) for n in numbers.group(1).split()]
+
+
+def start_time(pid: int, proc: Path) -> int | None:
+    # Имя процесса в скобках может содержать пробелы и скобки.
+    fields = (read_text(proc / str(pid) / "stat") or "").rpartition(")")[2].split()
+    return int(fields[19]) if len(fields) > 19 else None
+
+
+def inner_pids(pids: list[int], denied: list[int], proc: Path) -> dict[str, list[int]]:
+    """{"uid:gid": номера процессов denied, какими их видит сам контейнер}.
+
+    Глубину пространства pid задаёт главный процесс контейнера — самый старый:
+    остальные могут жить глубже (Docker в Docker) или ещё только входить в контейнер.
+    """
+    found = {pid: identity for pid in pids if (identity := process_identity(pid, proc))}
+    ages = [(started, len(found[pid][1])) for pid in found if (started := start_time(pid, proc)) is not None]
+    if not ages:
+        return {}
+    depth = min(ages)[1]
+    users: dict[str, list[int]] = {}
+    for pid in denied:
+        if pid in found and len(found[pid][1]) >= depth:
+            owner, numbers = found[pid]
+            users.setdefault(owner, []).append(numbers[depth - 1])
+    return users
 
 
 def split_grep(output: str) -> list[str]:
@@ -260,9 +289,14 @@ def split_grep(output: str) -> list[str]:
     return ["\n".join(lines) for lines in files.values()]
 
 
-def exec_fdinfo(cid: str, user: str) -> list[str] | None:
-    """Прочитать fdinfo изнутри контейнера от имени владельца процессов."""
-    script = 'grep -sH "^drm-" /proc/[0-9]*/fdinfo/*; true'
+def exec_fdinfo(cid: str, user: str, pids: list[int]) -> list[str] | None:
+    """Прочитать fdinfo процессов pids изнутри контейнера от имени их владельца.
+
+    Все подряд читать нельзя: с `--pid host` и `--pid container:` контейнер видит
+    чужие процессы, и их нагрузка приписалась бы ему.
+    """
+    paths = " ".join(f"/proc/{pid}/fdinfo/*" for pid in pids)
+    script = f'grep -sH "^drm-" {paths}; true'
     output = run(["docker", "exec", "-u", user, cid, "sh", "-c", script], timeout=3.0, limit=EXEC_LIMIT)
     return None if output is None else split_grep(output)
 
@@ -283,23 +317,25 @@ class FdinfoSampler:
 
     def _collect(self, cid: str, cgroup: Path, now: float) -> list[str] | None:
         texts: list[str] = []
-        foreign: set[str] = set()
-        for pid in cgroup_pids(cgroup):
+        denied: list[int] = []
+        pids = cgroup_pids(cgroup)
+        for pid in pids:
             found = read_fdinfo(pid, self.proc)
             if found is None:
-                owner = process_owner(pid, self.proc)
-                if owner:
-                    foreign.add(owner)
+                denied.append(pid)
             else:
                 texts.extend(found)
-        if not foreign or now < self.idle_until.get(cid, 0.0):
+        if not denied or now < self.idle_until.get(cid, 0.0):
             return texts
         # Зависший или неподходящий контейнер не должен тормозить каждый замер.
         if now < self.failed_until.get(cid, 0.0):
             return None
+        users = inner_pids(pids, denied, self.proc)
+        if not users:
+            return texts  # процессы успели завершиться
         inside = []
-        for user in sorted(foreign)[:MAX_EXEC_USERS]:
-            found = exec_fdinfo(cid, user)
+        for user in sorted(users)[:MAX_EXEC_USERS]:
+            found = exec_fdinfo(cid, user, users[user])
             if found is None:
                 self.failed_until[cid] = now + IDLE_EXEC_TTL
                 return None

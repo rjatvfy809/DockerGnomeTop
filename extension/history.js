@@ -2,6 +2,7 @@
 
 export const WINDOW_SECONDS = 300;
 export const METRIC_KEYS = ['cpu', 'ram', 'gpu', 'npu'];
+const DEVICE_KEYS = ['gpu', 'npu'];
 const SORT_SECONDS = 10;
 
 export class Series {
@@ -35,11 +36,12 @@ export function users(containers, key) {
     return containers.filter(c => c[`${key}_access`] ?? true);
 }
 
-// Сумма по контейнерам; null, если ни одно значение не известно.
+// Сумма по контейнерам; null, если ни одно значение не известно или устройство
+// не проброшено ни одному контейнеру: нагрузка остальных программ сюда не входит.
 export function total(containers, key) {
     const able = users(containers, key);
     const known = able.map(c => c[key]).filter(value => value !== null);
-    if (able.length && !known.length)
+    if (!known.length && (able.length || DEVICE_KEYS.includes(key)))
         return null;
     const sum = known.reduce((a, b) => a + b, 0);
     return key === 'ram' ? sum : Math.min(100, sum);
@@ -52,13 +54,12 @@ export class History {
 
     _clear() {
         this.total = emptySeries();
-        this.host = emptySeries();
         this.containers = new Map();
         this.latest = null;
     }
 
     add(sample) {
-        const {time, host, containers} = sample;
+        const {time, containers} = sample;
         // Часы перевели назад: старые точки оказались бы в будущем.
         if (this.latest && time < this.latest.time)
             this._clear();
@@ -68,10 +69,8 @@ export class History {
             if (!present.has(id))
                 this.containers.delete(id);
         }
-        for (const key of METRIC_KEYS) {
+        for (const key of METRIC_KEYS)
             this.total[key].push(time, total(containers, key));
-            this.host[key].push(time, host[key] ?? null);
-        }
         for (const container of containers) {
             if (!this.containers.has(container.id))
                 this.containers.set(container.id, emptySeries());
@@ -79,14 +78,6 @@ export class History {
             for (const key of METRIC_KEYS)
                 series[key].push(time, container[key]);
         }
-    }
-
-    // Если GPU или NPU не проброшен ни одному контейнеру, сумма всегда была бы нулём,
-    // поэтому вместо неё показывается загрузка всего компьютера.
-    summary(key) {
-        const whole = !users(this.latest.containers, key).length &&
-            Boolean(this.latest.host[`${key}_source`]);
-        return {whole, series: whole ? this.host[key] : this.total[key]};
     }
 
     // Контейнеры по убыванию среднего за 10 с, чтобы строки не прыгали.

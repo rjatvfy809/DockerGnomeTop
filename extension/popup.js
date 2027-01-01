@@ -49,16 +49,16 @@ function hostText(key, host) {
     return `весь компьютер: ${formatPercent(host[key] ?? null)}`;
 }
 
-function footnote(key, host, shown, hidden, whole) {
+function footnote(key, host, shown, hidden) {
     const notes = [];
     if (!shown && !hidden)
         notes.push('Нет запущенных контейнеров.');
     if (!host.docker_ok) {
         notes.push('Docker не отвечает: имена и устройства контейнеров неизвестны. ' +
             'Проверьте службу и группу docker.');
-    } else if (hidden && whole) {
-        notes.push('Устройство не проброшено ни одному контейнеру, поэтому показана загрузка ' +
-            `всего компьютера. Дать доступ: docker run ${DEVICE[key]}`);
+    } else if (hidden && !shown) {
+        notes.push('Устройство не проброшено ни одному контейнеру. ' +
+            `Дать доступ: docker run ${DEVICE[key]}`);
     } else if (hidden) {
         notes.push(`Устройство не проброшено контейнерам: ${hidden}.`);
     }
@@ -118,21 +118,20 @@ class DockerTopPopup extends St.BoxLayout {
     update(history, metric, maxGap) {
         const {time, host, containers} = history.latest;
         const {key, color, title} = metric;
-        const {series, whole} = history.summary(key);
+        const series = history.total[key];
         const ceiling = niceCeiling(key, series.max());
-        this._title.text = `${whole ? 'Весь компьютер' : 'Docker'} · ${title}`;
+        this._title.text = `Docker · ${title}`;
         this._title.style = `color: ${color};`;
         this._value.text = formatValue(key, series.points.at(-1)[1]);
         this._subtitle.text = `контейнеров: ${containers.length}`;
-        this._host.text = whole ? '' : hostText(key, host);
+        this._host.text = hostText(key, host);
         this._scale.text = `шкала до ${formatValue(key, ceiling)}`;
         this._graph.setData({series, now: time, ceiling, color, maxGap, grid: true});
 
         const access = ACCESS[key];
         const rows = history.rows(key).filter(row => !access || row.container[access]);
         this._updateRows(rows, {key, color, time, maxGap});
-        this._note.text = footnote(
-            key, host, rows.length, containers.length - rows.length, whole);
+        this._note.text = footnote(key, host, rows.length, containers.length - rows.length);
         this._note.visible = this._note.text !== '';
     }
 

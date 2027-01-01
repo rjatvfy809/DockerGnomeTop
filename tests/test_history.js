@@ -22,6 +22,7 @@ equal(series.points[0][0], 90, 'keeps one point before the window');
 equal(total([container('a', 60), container('b', 70)], 'cpu'), 100, 'percent is capped');
 equal(total([container('a', null)], 'cpu'), null, 'unknown stays unknown');
 equal(total([], 'cpu'), 0, 'no containers means no load');
+equal(total([], 'gpu'), null, 'no containers means no GPU users');
 
 const history = new History();
 history.add(sample(1, [container('a', 1), container('b', 5)]));
@@ -34,10 +35,10 @@ equal(total([withAccess(null, true), withAccess(0, false)], 'gpu'), null,
     'containers without the device do not hide missing data');
 const device = new History();
 device.add({time: 1, host: {gpu: 40, gpu_source: 'amdgpu'}, containers: [withAccess(0, false)]});
-equal(device.summary('gpu').series.points, [[1, 40]], 'whole computer when no container has GPU');
-equal(device.summary('cpu').whole, false, 'cpu is always about containers');
+equal(device.total.gpu.points, [[1, null]], 'load of other programs is not shown as Docker load');
+equal(device.total.cpu.points, [[1, 1]], 'cpu does not need a device');
 device.add({time: 2, host: {gpu: 50, gpu_source: 'amdgpu'}, containers: [withAccess(7, true)]});
-equal(device.summary('gpu').series.points.at(-1), [2, 7], 'containers when one has GPU');
+equal(device.total.gpu.points.at(-1), [2, 7], 'containers when one has GPU');
 device.add({time: 0.5, host: {}, containers: []});
 equal(device.total.cpu.points.length, 1, 'clock moved back clears history');
 
